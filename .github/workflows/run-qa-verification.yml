@@ -1,0 +1,204 @@
+name: Run QA Verification with Qase Integration
+
+on:
+  repository_dispatch:
+    types:
+      - pr-preview-deployed
+      - staging-deployed
+      - production-deployed
+
+env:
+  QASE_PROJECT_CODE: CG # Replace with your Qase project code
+
+jobs:
+  qa-with-qase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout QA Suite
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Playwright & Qase Reporter
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # -----------------------------------------------------------------------
+      # 1. CREATE QASE TEST RUN BEFORE TESTING STARTS (With PR Link, SHA & URLs)
+      # -----------------------------------------------------------------------
+      - name: Create Qase Test Run with Full Metadata
+        id: create_qase_run
+        run: |
+          ENV="${{ github.event.client_payload.test_env }}"
+          TARGET_URL="${{ github.event.client_payload.target_url }}"
+          APP_REPO="${{ github.event.client_payload.app_repo }}"
+          SHA="${{ github.event.client_payload.commit_sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          PR_NUM="${{ github.event.client_payload.pr_number }}"
+          CI_RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ -n "$PR_NUM" ]; then
+            PR_LINK="https://github.com/${APP_REPO}/pull/${PR_NUM}"
+            RUN_TITLE="[${ENV}] PR #${PR_NUM} (${SHORT_SHA}) — Automated QA Run"
+            INCLUDED_SUITE="@smoke (PR Preview Verification Suite)"
+          else
+            PR_LINK="N/A (Direct ${ENV} Release)"
+            RUN_TITLE="[${ENV}] Release (${SHORT_SHA}) — Automated QA Run"
+            INCLUDED_SUITE=$([ "$ENV" == "production" ] && echo "@prod-safe (Read-Only Smoke)" || echo "Full Regression Suite")
+          fi
+
+          DESCRIPTION=$(cat <<EOF
+          ### Execution Metadata
+          - **Environment:** \`${ENV}\`
+          - **Target URL Tested:** ${TARGET_URL}
+          - **Pull Request Link:** ${PR_LINK}
+          - **Commit SHA:** \`${SHA}\`
+          - **Included Test Scope:** ${INCLUDED_SUITE}
+          - **GitHub Actions Run:** ${CI_RUN_URL}
+          EOF
+          )
+
+          PAYLOAD=$(jq -n \
+            --arg title "$RUN_TITLE" \
+            --arg desc "$DESCRIPTION" \
+            --arg tag "$ENV" \
+            '{title: $title, description: $desc, tags: [$tag]}')
+
+          RESPONSE=$(curl --fail --show-error -s -X POST \
+            "https://api.qase.io/v1/run/${{ env.QASE_PROJECT_CODE }}" \
+            -H "Token: ${{ secrets.QASE_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          RUN_ID=$(echo "$RESPONSE" | jq -r '.result.id')
+          QASE_RUN_URL="https://app.qase.io/run/${{ env.QASE_PROJECT_CODE }}/dashboard/${RUN_ID}"
+
+          echo "run_id=${RUN_ID}" >> $GITHUB_OUTPUT
+          echo "qase_run_url=${QASE_RUN_URL}" >> $GITHUB_OUTPUT
+          echo "Created Qase Test Run: ${QASE_RUN_URL}"
+
+      # -----------------------------------------------------------------------
+      # 2. RUN PLAYWRIGHT (Auto-uploads Pass & Fail Screenshots to Qase Run)
+      # -----------------------------------------------------------------------
+      - name: Execute Playwright Suite & Upload Pass/Fail Screenshots
+        id: run_tests
+        env:
+          BASE_URL: ${{ github.event.client_payload.target_url }}
+          TEST_ENV: ${{ github.event.client_payload.test_env }}
+          QASE_API_TOKEN: ${{ secrets.QASE_API_TOKEN }}
+          QASE_PROJECT_CODE: ${{ env.QASE_PROJECT_CODE }}
+          QASE_RUN_ID: ${{ steps.create_qase_run.outputs.run_id }}
+        run: |
+          if [ "$TEST_ENV" == "production" ]; then
+            npx playwright test --grep @prod-safe
+          elif [ "$TEST_ENV" == "pr-preview" ]; then
+            npx playwright test --grep @smoke
+          else
+            npx playwright test
+          fi
+
+      # -----------------------------------------------------------------------
+      # 3. UPLOAD HTML REPORT TO QASE & COMPLETE / SAVE THE TEST RUN
+      # -----------------------------------------------------------------------
+      - name: Upload Playwright HTML Report & Complete Qase Run
+        if: always()
+        run: |
+          RUN_ID="${{ steps.create_qase_run.outputs.run_id }}"
+          CODE="${{ env.QASE_PROJECT_CODE }}"
+
+          # Zip full report folder (preserves CSS/JS assets) + keep standalone index.html
+          zip -r playwright-html-report.zip playwright-report/
+
+          # Upload HTML report and zip bundle to Qase Attachments
+          ATTACH_RES=$(curl --fail --show-error -s -X POST \
+            "https://api.qase.io/v1/attachment/${CODE}" \
+            -H "Token: ${{ secrets.QASE_API_TOKEN }}" \
+            -F "file=@playwright-report/index.html" \
+            -F "file=@playwright-html-report.zip")
+
+          HTML_URL=$(echo "$ATTACH_RES" | jq -r '.result[0].url')
+          ZIP_URL=$(echo "$ATTACH_RES" | jq -r '.result[1].url')
+
+          # Fetch current run description and append saved HTML report links
+          CURRENT_DESC=$(curl -s "https://api.qase.io/v1/run/${CODE}/${RUN_ID}" \
+            -H "Token: ${{ secrets.QASE_API_TOKEN }}" | jq -r '.result.description')
+
+          UPDATED_DESC=$(printf "%s\n\n### Saved Playwright HTML Reports\n- **HTML Report (index.html):** %s\n- **Full Report Archive (.zip):** %s" \
+            "$CURRENT_DESC" "$HTML_URL" "$ZIP_URL")
+
+          UPDATE_PAYLOAD=$(jq -n --arg desc "$UPDATED_DESC" '{description: $desc}')
+
+          curl --fail --show-error -s -X PATCH \
+            "https://api.qase.io/v1/run/${CODE}/${RUN_ID}" \
+            -H "Token: ${{ secrets.QASE_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "$UPDATE_PAYLOAD"
+
+          # Mark Qase Run as Completed so results & attachments are saved
+          curl --fail --show-error -s -X POST \
+            "https://api.qase.io/v1/run/${CODE}/${RUN_ID}/complete" \
+            -H "Token: ${{ secrets.QASE_API_TOKEN }}"
+
+      # -----------------------------------------------------------------------
+      # 4. SEND QASE TEST RUN URL & VERDICT BACK TO THE APPLICATION REPO
+      # -----------------------------------------------------------------------
+      - name: Send Qase Run URL & Pass/Fail Status Back to App Repo
+        if: always()
+        run: |
+          ENV="${{ github.event.client_payload.test_env }}"
+          APP_REPO="${{ github.event.client_payload.app_repo }}"
+          SHA="${{ github.event.client_payload.commit_sha }}"
+          PR_NUM="${{ github.event.client_payload.pr_number }}"
+          QASE_URL="${{ steps.create_qase_run.outputs.qase_run_url }}"
+          CI_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ "${{ steps.run_tests.outcome }}" == "success" ]; then
+            STATE="success"
+            DESC="Testing Passed on ${ENV}"
+            ICON="✅"
+          else
+            STATE="failure"
+            DESC="Testing Failed on ${ENV}"
+            ICON="❌"
+          fi
+
+          # Status 1: Unlocks App Repo Commit Status (links to GitHub Actions CI logs)
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${APP_REPO}/statuses/${SHA}" \
+            -d "{
+              \"state\": \"${STATE}\",
+              \"context\": \"QA Verification (${ENV})\",
+              \"description\": \"${DESC}\",
+              \"target_url\": \"${CI_URL}\"
+            }"
+
+          # Status 2: Dedicated Qase Test Run Link directly in App Repo Checks!
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${APP_REPO}/statuses/${SHA}" \
+            -d "{
+              \"state\": \"${STATE}\",
+              \"context\": \"Qase Test Run (${ENV})\",
+              \"description\": \"View pass/fail screenshots & HTML report in Qase\",
+              \"target_url\": \"${QASE_URL}\"
+            }"
+
+          # If triggered by a Pull Request, also post a direct comment with the Qase URL on the PR
+          if [ -n "$PR_NUM" ]; then
+            COMMENT_BODY=$(jq -n \
+              --arg body "${ICON} **${DESC}** | **Environment URL:** ${{ github.event.client_payload.target_url }} | **Qase Test Run (Screenshots & HTML Report):** ${QASE_URL}" \
+              '{body: $body}')
+
+            curl --fail --show-error -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+              "https://api.github.com/repos/${APP_REPO}/issues/${PR_NUM}/comments" \
+              -d "$COMMENT_BODY"
+          fi
