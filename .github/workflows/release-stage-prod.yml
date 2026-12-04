@@ -1,0 +1,193 @@
+name: Release to Staging & Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Select environment to deploy'
+        type: choice
+        required: true
+        default: 'staging'
+        options:
+          - staging
+          - production
+      release_ref:
+        description: 'Branch, tag (e.g. v1.2.0), or commit SHA to deploy'
+        type: string
+        required: true
+        default: 'main'
+      dry_run:
+        description: 'Dry-run mode (test workflow UI without live deployment)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  statuses: write
+
+env:
+  QA_REPO: my-org/qa-playwright-suite
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # STEP 1: Resolve Target URL & Exact Commit SHA
+  # ---------------------------------------------------------------------------
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      resolved_sha: ${{ steps.meta.outputs.sha }}
+      target_env: ${{ github.event.inputs.target_environment }}
+      target_url: ${{ steps.meta.outputs.url }}
+    steps:
+      - name: Checkout Release Ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_ref }}
+
+      - name: Resolve SHA and Environment URL
+        id: meta
+        run: |
+          FULL_SHA=$(git rev-parse HEAD)
+          ENV="${{ github.event.inputs.target_environment }}"
+
+          if [ "$ENV" == "production" ]; then
+            URL="https://www.yourdomain.com"
+          else
+            URL="https://staging.yourdomain.com"
+          fi
+
+          echo "sha=${FULL_SHA}" >> $GITHUB_OUTPUT
+          echo "url=${URL}" >> $GITHUB_OUTPUT
+
+  # ---------------------------------------------------------------------------
+  # STEP 2: Deploy to Staging or Production, Send URL to QA Repo & Update Status
+  # ---------------------------------------------------------------------------
+  deploy-and-verify-release:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    environment:
+      # Configure 'Required reviewers' on the 'production' environment in Repo Settings
+      name: ${{ needs.prepare-release.outputs.target_env }}
+      url: ${{ needs.prepare-release.outputs.target_url }}
+    steps:
+      - name: Production Gate — Confirm Staging QA Passed First
+        if: needs.prepare-release.outputs.target_env == 'production' && github.event.inputs.dry_run == false
+        run: |
+          STG_STATE=$(curl -s \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/commits/${{ needs.prepare-release.outputs.resolved_sha }}/status" \
+            | jq -r '.statuses[] | select(.context == "QA Verification (staging)") | .state' | head -n 1)
+
+          if [ "$STG_STATE" != "success" ]; then
+            echo "BLOCKED: Commit ${{ needs.prepare-release.outputs.resolved_sha }} has not passed QA Verification (staging)."
+            exit 1
+          fi
+
+      - name: Checkout Verified Commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.resolved_sha }}
+
+      - name: Deploy Code to ${{ needs.prepare-release.outputs.target_env }}
+        run: |
+          ENV="${{ needs.prepare-release.outputs.target_env }}"
+          URL="${{ needs.prepare-release.outputs.target_url }}"
+          SHA="${{ needs.prepare-release.outputs.resolved_sha }}"
+
+          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
+            echo "[DRY RUN] Deploying ${SHA} to ${ENV} (${URL})"
+          else
+            echo "Deploying ${SHA} to ${ENV} (${URL})..."
+            # Replace with your actual Staging / Production deployment command
+          fi
+
+      - name: Set Commit QA Status to Pending
+        if: github.event.inputs.dry_run == false
+        run: |
+          ENV="${{ needs.prepare-release.outputs.target_env }}"
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/${{ needs.prepare-release.outputs.resolved_sha }}" \
+            -d "{
+              \"state\": \"pending\",
+              \"context\": \"QA Verification (${ENV})\",
+              \"description\": \"Deployed to ${ENV}. Waiting for QA repo results...\",
+              \"target_url\": \"${{ needs.prepare-release.outputs.target_url }}\"
+            }"
+
+      - name: Pass Deployed URL to QA Repo (repository_dispatch)
+        run: |
+          ENV="${{ needs.prepare-release.outputs.target_env }}"
+          PAYLOAD=$(cat <<EOF
+          {
+            "event_type": "${ENV}-deployed",
+            "client_payload": {
+              "target_url": "${{ needs.prepare-release.outputs.target_url }}",
+              "test_env": "${ENV}",
+              "app_repo": "${{ github.repository }}",
+              "commit_sha": "${{ needs.prepare-release.outputs.resolved_sha }}"
+            }
+          }
+          EOF
+          )
+
+          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
+            echo "[DRY RUN] Payload sent to ${{ env.QA_REPO }}:"
+            echo "$PAYLOAD"
+          else
+            curl --fail --show-error -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+              "https://api.github.com/repos/${{ env.QA_REPO }}/dispatches" \
+              -d "$PAYLOAD"
+          fi
+
+      - name: Wait for QA Repo Verdict & Notify Passed / Failed
+        id: qa_result
+        run: |
+          ENV="${{ needs.prepare-release.outputs.target_env }}"
+          SHA="${{ needs.prepare-release.outputs.resolved_sha }}"
+
+          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
+            echo "status=Testing Passed (Dry Run)" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          for i in {1..40}; do
+            STATE=$(curl -s \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              "https://api.github.com/repos/${{ github.repository }}/commits/${SHA}/status" \
+              | jq -r ".statuses[] | select(.context == \"QA Verification (${ENV})\") | .state" | head -n 1)
+
+            echo "Poll $i/40 — ${ENV} QA Status: ${STATE:-pending}"
+
+            if [ "$STATE" == "success" ]; then
+              echo "status=Testing Passed" >> $GITHUB_OUTPUT
+              echo "SUCCESS: QA Testing Passed on ${ENV}!"
+              exit 0
+            elif [ "$STATE" == "failure" ] || [ "$STATE" == "error" ]; then
+              echo "status=Testing Failed" >> $GITHUB_OUTPUT
+              echo "FAILED: QA Testing Failed on ${ENV}!"
+              exit 1
+            fi
+            sleep 15
+          done
+
+          echo "status=Testing Timed Out" >> $GITHUB_OUTPUT
+          exit 1
+
+      - name: Write Final Release & QA Notification Summary
+        if: always()
+        run: |
+          {
+            echo "## Deployment & QA Verification Report"
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Environment** | \`${{ needs.prepare-release.outputs.target_env }}\` |"
+            echo "| **Deployed URL** | ${{ needs.prepare-release.outputs.target_url }} |"
+            echo "| **Commit SHA** | \`${{ needs.prepare-release.outputs.resolved_sha }}\` |"
+            echo "| **QA Notification** | **${{ steps.qa_result.outputs.status || 'Testing Failed' }}** |"
+          } >> $GITHUB_STEP_SUMMARY
