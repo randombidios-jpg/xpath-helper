@@ -1,0 +1,64 @@
+name: Run QA Verification & Report Status Back
+
+on:
+  repository_dispatch:
+    types:
+      - pr-preview-deployed
+      - staging-deployed
+      - production-deployed
+
+jobs:
+  execute-qa-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Playwright & Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright Against Deployed URL
+        id: run_tests
+        env:
+          BASE_URL: ${{ github.event.client_payload.target_url }}
+          TEST_ENV: ${{ github.event.client_payload.test_env }}
+        run: |
+          if [ "$TEST_ENV" == "production" ]; then
+            npx playwright test --grep @prod-safe
+          elif [ "$TEST_ENV" == "pr-preview" ]; then
+            npx playwright test --grep @smoke
+          else
+            npx playwright test
+          fi
+
+      - name: Share Testing Passed / Failed Status Back to App Repo
+        if: always()
+        run: |
+          ENV="${{ github.event.client_payload.test_env }}"
+          APP_REPO="${{ github.event.client_payload.app_repo }}"
+          SHA="${{ github.event.client_payload.commit_sha }}"
+
+          if [ "${{ steps.run_tests.outcome }}" == "success" ]; then
+            FINAL_STATE="success"
+            DESC="Testing Passed on ${ENV}"
+          else
+            FINAL_STATE="failure"
+            DESC="Testing Failed on ${ENV} — check QA workflow logs"
+          fi
+
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${APP_REPO}/statuses/${SHA}" \
+            -d "{
+              \"state\": \"${FINAL_STATE}\",
+              \"context\": \"QA Verification (${ENV})\",
+              \"description\": \"${DESC}\",
+              \"target_url\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+            }"
