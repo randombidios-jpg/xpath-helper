@@ -1,0 +1,115 @@
+name: PR Preview Deploy & QA Verification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: write
+
+env:
+  QA_REPO: my-org/qa-playwright-suite
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. PR CREATED / UPDATED -> Deploy PR Link, Send to QA Repo & Update PR Status
+  # ---------------------------------------------------------------------------
+  deploy-and-verify-pr:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@v4
+
+      - name: Deploy PR Preview Environment
+        id: deploy
+        run: |
+          PR_NUM="${{ github.event.number }}"
+          PR_URL="https://pr-${PR_NUM}.preview.yourdomain.com"
+          echo "Deploying PR #${PR_NUM} (${{ github.event.pull_request.head.sha }}) to ${PR_URL}..."
+          # Replace with your actual preview deploy CLI (e.g., Vercel, Cloudflare, Helm)
+          echo "pr_url=${PR_URL}" >> $GITHUB_OUTPUT
+
+      - name: Set PR Status to Pending (Blocks Merge Until QA Replies)
+        run: |
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+            -d '{
+              "state": "pending",
+              "context": "QA Verification (pr-preview)",
+              "description": "PR deployed. Waiting for QA repo test results...",
+              "target_url": "${{ steps.deploy.outputs.pr_url }}"
+            }'
+
+      - name: Send PR Link to QA Repo (repository_dispatch)
+        run: |
+          curl --fail --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}" \
+            "https://api.github.com/repos/${{ env.QA_REPO }}/dispatches" \
+            -d '{
+              "event_type": "pr-preview-deployed",
+              "client_payload": {
+                "target_url": "${{ steps.deploy.outputs.pr_url }}",
+                "test_env": "pr-preview",
+                "app_repo": "${{ github.repository }}",
+                "commit_sha": "${{ github.event.pull_request.head.sha }}",
+                "pr_number": "${{ github.event.number }}"
+              }
+            }'
+
+      - name: Wait for QA Repo to Share Status & Update PR
+        id: qa_wait
+        run: |
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          for i in {1..30}; do
+            STATE=$(curl -s \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              "https://api.github.com/repos/${{ github.repository }}/commits/${HEAD_SHA}/status" \
+              | jq -r '.statuses[] | select(.context == "QA Verification (pr-preview)") | .state' | head -n 1)
+
+            echo "Poll $i/30 — PR QA Status: ${STATE:-pending}"
+
+            if [ "$STATE" == "success" ]; then
+              echo "verdict=Testing Passed" >> $GITHUB_OUTPUT
+              echo "PR #${{ github.event.number }} QA Testing Passed!"
+              exit 0
+            elif [ "$STATE" == "failure" ] || [ "$STATE" == "error" ]; then
+              echo "verdict=Testing Failed" >> $GITHUB_OUTPUT
+              echo "PR #${{ github.event.number }} QA Testing Failed!"
+              exit 1
+            fi
+            sleep 15
+          done
+
+          echo "verdict=Testing Timed Out" >> $GITHUB_OUTPUT
+          exit 1
+
+      - name: Comment Preview URL & QA Verdict on PR
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const verdict = "${{ steps.qa_wait.outputs.verdict }}" || "Testing Failed";
+            const icon = verdict === "Testing Passed" ? "✅" : "❌";
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `${icon} **PR Preview Link:** ${{ steps.deploy.outputs.pr_url }}\n**QA Status:** ${verdict}`
+            });
+
+  # ---------------------------------------------------------------------------
+  # 2. PR CLOSED / MERGED -> Tear Down Temporary PR Preview Environment
+  # ---------------------------------------------------------------------------
+  cleanup-pr-preview:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Destroy PR Preview Link
+        run: echo "Cleaning up preview environment for PR #${{ github.event.number }}"
